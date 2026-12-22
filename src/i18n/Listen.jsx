@@ -24,6 +24,11 @@ function pickVoice(lang) {
   return null
 }
 
+const hasExact = (lang) => window.speechSynthesis.getVoices().some((v) => v.lang.replace('_', '-').toLowerCase().startsWith(lang))
+
+// Online fallback when the device has no voice for the language (e.g. Marathi on Chrome/Windows).
+const ttsUrl = (text, lang) => `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(text)}`
+
 // getVoices() is empty until the browser has loaded them; wait for it (max ~1.5s).
 function voicesReady() {
   return new Promise((resolve) => {
@@ -52,9 +57,11 @@ export function useSpeech() {
   const [status, setStatus] = useState('idle')
   const [error, setError] = useState('')
   const run = useRef(0)
+  const audio = useRef(null)
 
   const stop = useCallback(() => {
     run.current++
+    if (audio.current) { audio.current.pause(); audio.current = null }
     if (speechSupported()) window.speechSynthesis.cancel()
     setStatus('idle')
     setError('')
@@ -72,7 +79,9 @@ export function useSpeech() {
     const sl = forceLang || lang
     const native = pickVoice(sl)
     const english = pickVoice('en')
-    if (sl !== 'en' && !native) setError('no-voice')
+    // Use a real voice only if the device has one for this exact language; otherwise stream online audio.
+    const online = sl !== 'en' && !hasExact(sl)
+    if (online && !native) setError('')
     let i = 0
     const next = () => {
       if (id !== run.current) return
@@ -80,6 +89,21 @@ export function useSpeech() {
       const chunk = chunks[i++]
       // Devanagari text -> Hindi/Marathi voice; plain English text -> English voice.
       const useNative = sl !== 'en' && DEVANAGARI.test(chunk)
+      if (useNative && online) {
+        const a = new Audio(ttsUrl(chunk, sl))
+        audio.current = a
+        a.onended = next
+        a.onerror = () => {
+          audio.current = null
+          if (id !== run.current) return
+          if (!native) { setError('no-voice'); setStatus('idle'); return }
+          const u = new SpeechSynthesisUtterance(chunk)
+          u.voice = native; u.lang = native.lang; u.rate = 0.92; u.onend = next
+          window.speechSynthesis.speak(u)
+        }
+        a.play().catch(a.onerror)
+        return
+      }
       const voice = useNative ? native : (sl === 'en' ? english : english || native)
       const u = new SpeechSynthesisUtterance(chunk)
       u.lang = voice?.lang || (useNative ? LOCALE[sl] : 'en-IN')
@@ -92,8 +116,8 @@ export function useSpeech() {
     next()
   }, [lang])
 
-  const pause = useCallback(() => { window.speechSynthesis.pause(); setStatus('paused') }, [])
-  const resume = useCallback(() => { window.speechSynthesis.resume(); setStatus('playing') }, [])
+  const pause = useCallback(() => { audio.current ? audio.current.pause() : window.speechSynthesis.pause(); setStatus('paused') }, [])
+  const resume = useCallback(() => { audio.current ? audio.current.play() : window.speechSynthesis.resume(); setStatus('playing') }, [])
 
   useEffect(() => () => { if (speechSupported()) window.speechSynthesis.cancel() }, [])
   // warm up the async voice list
