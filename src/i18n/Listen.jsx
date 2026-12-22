@@ -5,14 +5,34 @@ import { useLang, useT } from './index'
 const LOCALE = { en: 'en-IN', hi: 'hi-IN', mr: 'mr-IN' }
 export const speechSupported = () => typeof window !== 'undefined' && 'speechSynthesis' in window
 
+const DEVANAGARI = /[\u0900-\u097F]/
+
+// Prefer natural-sounding voices (Google / Microsoft) over robotic defaults.
+function best(list) {
+  return list.find((v) => /google|natural|online/i.test(v.name)) || list.find((v) => /microsoft/i.test(v.name)) || list[0] || null
+}
+
 function pickVoice(lang) {
   const voices = window.speechSynthesis.getVoices()
-  const loc = LOCALE[lang]
-  return voices.find((v) => v.lang.replace('_', '-').toLowerCase() === loc.toLowerCase())
-    || voices.find((v) => v.lang.toLowerCase().startsWith(lang))
-    // Marathi voices are often missing; Hindi shares the Devanagari script and reads it well.
-    || (lang === 'mr' ? voices.find((v) => v.lang.toLowerCase().startsWith('hi')) : null)
-    || null
+  const norm = (v) => v.lang.replace('_', '-').toLowerCase()
+  const exact = best(voices.filter((v) => norm(v) === LOCALE[lang].toLowerCase()))
+  if (exact) return exact
+  const same = best(voices.filter((v) => norm(v).startsWith(lang)))
+  if (same) return same
+  // Marathi voices are often missing; Hindi shares the Devanagari script and reads it well.
+  if (lang === 'mr') return best(voices.filter((v) => norm(v).startsWith('hi')))
+  return null
+}
+
+// getVoices() is empty until the browser has loaded them; wait for it (max ~1.5s).
+function voicesReady() {
+  return new Promise((resolve) => {
+    const synth = window.speechSynthesis
+    if (synth.getVoices().length) return resolve()
+    const done = () => { synth.removeEventListener('voiceschanged', done); resolve() }
+    synth.addEventListener('voiceschanged', done)
+    setTimeout(done, 1500)
+  })
 }
 
 function split(text) {
@@ -30,34 +50,45 @@ function split(text) {
 export function useSpeech() {
   const { lang } = useLang()
   const [status, setStatus] = useState('idle')
+  const [error, setError] = useState('')
   const run = useRef(0)
 
   const stop = useCallback(() => {
     run.current++
     if (speechSupported()) window.speechSynthesis.cancel()
     setStatus('idle')
+    setError('')
   }, [])
 
-  const speak = useCallback((text, forceLang) => {
+  const speak = useCallback(async (text, forceLang) => {
     if (!speechSupported() || !text?.trim()) return
     window.speechSynthesis.cancel()
     const id = ++run.current
+    setError('')
+    setStatus('playing')
+    await voicesReady()
+    if (id !== run.current) return
     const chunks = split(text)
     const sl = forceLang || lang
-    const voice = pickVoice(sl)
+    const native = pickVoice(sl)
+    const english = pickVoice('en')
+    if (sl !== 'en' && !native) setError('no-voice')
     let i = 0
     const next = () => {
       if (id !== run.current) return
       if (i >= chunks.length) { setStatus('idle'); return }
-      const u = new SpeechSynthesisUtterance(chunks[i++])
-      u.lang = voice?.lang || LOCALE[sl]
+      const chunk = chunks[i++]
+      // Devanagari text -> Hindi/Marathi voice; plain English text -> English voice.
+      const useNative = sl !== 'en' && DEVANAGARI.test(chunk)
+      const voice = useNative ? native : (sl === 'en' ? english : english || native)
+      const u = new SpeechSynthesisUtterance(chunk)
+      u.lang = voice?.lang || (useNative ? LOCALE[sl] : 'en-IN')
       if (voice) u.voice = voice
       u.rate = 0.92
       u.onend = next
       u.onerror = () => { if (id === run.current) setStatus('idle') }
       window.speechSynthesis.speak(u)
     }
-    setStatus('playing')
     next()
   }, [lang])
 
@@ -70,7 +101,7 @@ export function useSpeech() {
   // changing language mid-playback stops the old voice
   useEffect(() => { stop() }, [lang, stop])
 
-  return { status, speak, stop, pause, resume }
+  return { status, error, speak, stop, pause, resume }
 }
 
 // Collect only the text a person can actually see (skips hidden panels, charts, inputs, icons).
@@ -93,7 +124,7 @@ function pageText() {
 /** Header control: listen to the current page; pause / stop while playing. */
 export function ListenButton({ text }) {
   const t = useT()
-  const { status, speak, stop, pause, resume } = useSpeech()
+  const { status, error, speak, stop, pause, resume } = useSpeech()
   if (!speechSupported()) return null
   const base = 'flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition'
   if (status === 'idle') {
@@ -105,6 +136,7 @@ export function ListenButton({ text }) {
   }
   return (
     <div className="flex items-center gap-1 rounded-lg border border-brand-300 bg-brand-50 p-0.5" role="group" aria-label={t('Audio controls')}>
+      {error === 'no-voice' && <span className="px-1.5 text-[11px] text-amber-700">{t('No voice installed for this language - install it in your device settings')}</span>}
       <button onClick={status === 'playing' ? pause : resume} className="rounded-md p-1.5 text-brand-700 hover:bg-white" aria-label={status === 'playing' ? t('Pause') : t('Play')} title={status === 'playing' ? t('Pause') : t('Play')}>
         {status === 'playing' ? <Pause size={16} /> : <Play size={16} />}
       </button>
